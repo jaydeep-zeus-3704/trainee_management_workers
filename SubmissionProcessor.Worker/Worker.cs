@@ -112,7 +112,7 @@ public class Worker : BackgroundService
                     job.Status = Enums.JobStatus.PROCESSING;
                     try
                     {
-                        throw new Exception("");
+                        
                         job.StartedAt = DateTime.UtcNow;
                         _logger.LogInformation($" [x] Received: {message}");
                         await _channel.BasicAckAsync(deliveryTag: ea.DeliveryTag, multiple: false);
