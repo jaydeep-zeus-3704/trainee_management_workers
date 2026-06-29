@@ -1,6 +1,4 @@
 namespace SubmissionProcessor.Worker;
-
-using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -16,6 +14,8 @@ public class Worker : BackgroundService
     private readonly IConfiguration _configuration;
     private IConnection? _connection;
     private IChannel? _channel;
+
+
 
     private readonly IServiceProvider _serviceProvider;
     public Worker(ILogger<Worker> logger, IConfiguration configuration, IServiceProvider serviceProvider)
@@ -33,16 +33,19 @@ public class Worker : BackgroundService
             ConnectionFactory factory = new ConnectionFactory
             {
                 HostName = _configuration["RabbitMQ:Host"]!,
-                UserName = _configuration["RabbitMQ:Username"]!,
-                Password = _configuration["RabbitMQ:Password"]!,
+                UserName = Environment.GetEnvironmentVariable("RabbitMQUsername")!,
+                Password = Environment.GetEnvironmentVariable("RabbitMQPassword")!,
             };
             _connection = await factory.CreateConnectionAsync();
             _channel = await _connection.CreateChannelAsync();
+            
             string queueName = _configuration["RabbitMQ:QueueName"]!;
+            string deadLetterQueue=_configuration["RabbitMQ:DeadLetterQueue"]!;
+            string deadLetterExchange=_configuration["RabbitMQ:DeadLetterExchange"]!;
 
-            var queueArguments = new Dictionary<string, object?>
+            Dictionary<string,object?> queueArguments = new Dictionary<string, object?>
            {
-            { "x-dead-letter-exchange", "submission-processing-dlx" },
+            { "x-dead-letter-exchange", deadLetterExchange},
             { "x-dead-letter-routing-key", queueName }
            };
 
@@ -54,21 +57,18 @@ public class Worker : BackgroundService
                 autoDelete: false,
                 arguments: queueArguments
             );
-
-
-
             await _channel.ExchangeDeclareAsync(
-               "submission-processing-dlx",
+               deadLetterExchange,
                ExchangeType.Direct,
                durable: true);
 
-            await _channel.QueueDeclareAsync("submission-processing-dead-letter",
+            await _channel.QueueDeclareAsync(deadLetterQueue,
                durable: true,
                exclusive: false,
                autoDelete: false);
 
-            await _channel.QueueBindAsync("submission-processing-dead-letter", 
-                            "submission-processing-dlx", 
+            await _channel.QueueBindAsync(deadLetterQueue, 
+                            deadLetterExchange, 
                             routingKey: queueName);
 
             _logger.LogInformation($"Connected to RabbmitMQ queue {queueName}");
@@ -98,21 +98,21 @@ public class Worker : BackgroundService
                     ProcessingJob job = await context.ProcessingJob
                      .FirstOrDefaultAsync((job) => job.CorrelationId == MessageJSON.CorrelationId)
                      ?? throw new NotFoundException("job not found");
-
                     int fileId = MessageJSON.FileId;
                     Metadata data = await context.Metadata.FindAsync(fileId) ?? throw new NotFoundException("Metadata not found ");
-
                     string filePath = Path.Combine(Environment.GetEnvironmentVariable("LocalStorage")!, data.GeneratedStorageName);
-
-                    if (ChecksumHelper.CalculateSha256(filePath).Equals(data.CheckSum))
-                        _logger.LogInformation("Check Sum matched !");
-                    else
-                        _logger.LogError("Check Sum match failed !");
-
+                    if (ChecksumHelper.CalculateSha256(filePath).Equals(data.CheckSum)){
+                         _logger.LogInformation("Check Sum matched !");
+                    }
+                    else {
+                         _logger.LogError("Check Sum match failed !");
+                          await _channel.BasicNackAsync(deliveryTag: ea.DeliveryTag, multiple: false, requeue: false);
+                          job.Status = Enums.JobStatus.FAILED;
+                          return;
+                    }
                     job.Status = Enums.JobStatus.PROCESSING;
                     try
-                    {
-                        
+                    { 
                         job.StartedAt = DateTime.UtcNow;
                         _logger.LogInformation($" [x] Received: {message}");
                         await _channel.BasicAckAsync(deliveryTag: ea.DeliveryTag, multiple: false);
